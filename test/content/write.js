@@ -361,3 +361,92 @@ t.test('writes to cache with default options', t => {
     },
   })
 })
+
+t.test('closes the tmp file descriptor when the write fails', async t => {
+  const fsm = require('fs-minipass')
+  const streams = []
+  class WriteStream extends fsm.WriteStream {
+    constructor (...args) {
+      super(...args)
+      streams.push(this)
+    }
+  }
+  const write = t.mock('../../lib/content/write.js', {
+    'fs-minipass': { ...fsm, WriteStream },
+  })
+  const CONTENT = 'foobarbaz'
+  const closed = () => streams.splice(0).map(s => s.fd)
+  const opened = async () => {
+    while (!streams.length || streams[0].fd === null) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+
+  t.test('integrity mismatch with data buffered before the write starts', async t => {
+    await t.rejects(
+      write.stream(t.testdir(), { integrity: ssri.fromData('nope') }).end(CONTENT).promise(),
+      { code: 'EINTEGRITY' }
+    )
+    t.same(closed(), [null], 'fd closed before rejecting')
+  })
+
+  t.test('size mismatch', async t => {
+    await t.rejects(
+      write.stream(t.testdir(), { size: 1 }).end(CONTENT).promise(),
+      { code: 'EBADSIZE' }
+    )
+    t.same(closed(), [null], 'fd closed before rejecting')
+  })
+
+  t.test('integrity mismatch with data arriving in chunks', async t => {
+    const putter = write.stream(t.testdir(), { integrity: ssri.fromData('nope') })
+    putter.write('foo')
+    await opened()
+    putter.end('barbaz')
+    await t.rejects(putter.promise(), { code: 'EINTEGRITY' })
+    t.same(closed(), [null], 'fd closed before rejecting')
+  })
+
+  t.test('input stream error', async t => {
+    const putter = write.stream(t.testdir())
+    putter.write('foo')
+    setTimeout(() => putter.inputStream.emit('error', new Error('bleh')))
+    await t.rejects(putter.promise(), { message: 'bleh' })
+    // the stream rejects as soon as the input errors, content handling settles after
+    await t.rejects(putter.handleContentP, { message: 'bleh' })
+    t.same(closed(), [null], 'fd closed once content handling settles')
+  })
+
+  t.test('input stream error with an integrity emitter', async t => {
+    const integrityEmitter = new Minipass()
+    const putter = write.stream(t.testdir(), { integrityEmitter })
+    putter.write('foo')
+    setTimeout(() => putter.inputStream.emit('error', new Error('bleh')))
+    await t.rejects(putter.promise(), { message: 'bleh' })
+    // the stream rejects as soon as the input errors, content handling settles after
+    await t.rejects(putter.handleContentP, { message: 'bleh' })
+    t.same(closed(), [null], 'fd closed once content handling settles')
+  })
+
+  t.test('integrity emitter error', async t => {
+    const integrityEmitter = new Minipass()
+    const putter = write.stream(t.testdir(), { integrityEmitter })
+    putter.write('foo')
+    await opened()
+    const rejected = t.rejects(putter.promise(), { code: 'EINTEGRITY' })
+    integrityEmitter.emit('error', Object.assign(new Error('bad body'), { code: 'EINTEGRITY' }))
+    await rejected
+    await t.rejects(putter.handleContentP, { code: 'EINTEGRITY' })
+    t.same(closed(), [null], 'fd closed once content handling settles')
+  })
+
+  t.test('tmp file cannot be opened', async t => {
+    const write = t.mock('../../lib/content/write.js', {
+      'fs-minipass': { ...fsm, WriteStream },
+      '../../lib/util/tmp.js': { tmpName: cache => path.join(cache, 'tmp', 'taken') },
+    })
+    const CACHE = t.testdir({ tmp: { taken: 'already here' } })
+    await t.rejects(write.stream(CACHE).end(CONTENT).promise(), { code: 'EEXIST' })
+    t.same(closed(), [null], 'no fd was opened')
+  })
+})
