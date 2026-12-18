@@ -268,17 +268,16 @@ t.test('hasContent: tests content existence', async t => {
   )
 })
 
-t.test('hasContent: permission error', (t) => {
+t.test('hasContent: permission error', async t => {
   const CACHE = t.testdir()
-  // setup a syntetic permission error
   const mockedRead = getReadStatFailure(t, permissionError)
+  const result = mockedRead.hasContent(CACHE, 'sha1-deadbeef sha1-13371337')
 
-  t.plan(1)
-  t.rejects(
-    mockedRead.hasContent(CACHE, 'sha1-deadbeef sha1-13371337'),
-    permissionError,
-    'should reject on permission errors'
-  )
+  if (process.platform === 'win32') {
+    t.equal(await result, false, 'treats EPERM as missing content on Windows')
+  } else {
+    await t.rejects(result, permissionError, 'should reject on permission errors')
+  }
 })
 
 t.test('hasContent: generic error', (t) => {
