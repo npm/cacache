@@ -361,3 +361,226 @@ t.test('writes to cache with default options', t => {
     },
   })
 })
+
+t.test('closes the tmp file when the write settles', async t => {
+  const fsp = require('fs/promises')
+  const handles = []
+  let failClose = null
+  let writing = 0
+  let overlapped = 0
+  let failWrite = null
+  const open = async (...args) => {
+    const handle = await fsp.open(...args)
+    handles.push(handle)
+    const handleWrite = handle.write.bind(handle)
+    handle.write = async (...writeArgs) => {
+      if (++writing > 1) {
+        overlapped++
+      }
+      try {
+        if (failWrite) {
+          const er = failWrite
+          failWrite = null
+          throw er
+        }
+        return await handleWrite(...writeArgs)
+      } finally {
+        writing--
+      }
+    }
+    const close = handle.close.bind(handle)
+    handle.close = async () => {
+      await close()
+      if (failClose) {
+        const er = failClose
+        failClose = null
+        throw er
+      }
+    }
+    return handle
+  }
+  const mockWrite = (mocks = {}) => t.mock('../../lib/content/write.js', {
+    'fs/promises': { ...fsp, open },
+    ...mocks,
+  })
+  const write = mockWrite()
+  const CONTENT = 'foobarbaz'
+  const closed = () => handles.splice(0).map(h => h.fd)
+  const opened = async () => {
+    while (!handles.length) {
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+
+  t.test('integrity mismatch with data buffered before the write starts', async t => {
+    await t.rejects(
+      write.stream(t.testdir(), { integrity: ssri.fromData('nope') }).end(CONTENT).promise(),
+      { code: 'EINTEGRITY' }
+    )
+    t.same(closed(), [-1], 'closed before rejecting')
+  })
+
+  t.test('size mismatch', async t => {
+    await t.rejects(
+      write.stream(t.testdir(), { size: 1 }).end(CONTENT).promise(),
+      { code: 'EBADSIZE' }
+    )
+    t.same(closed(), [-1], 'closed before rejecting')
+  })
+
+  t.test('integrity mismatch with data arriving in chunks', async t => {
+    const putter = write.stream(t.testdir(), { integrity: ssri.fromData('nope') })
+    putter.write('foo')
+    await opened()
+    putter.end('barbaz')
+    await t.rejects(putter.promise(), { code: 'EINTEGRITY' })
+    t.same(closed(), [-1], 'closed before rejecting')
+  })
+
+  t.test('input stream error', async t => {
+    const putter = write.stream(t.testdir())
+    putter.write('foo')
+    setTimeout(() => putter.inputStream.emit('error', new Error('bleh')))
+    await t.rejects(putter.promise(), { message: 'bleh' })
+    // the stream rejects as soon as the input errors, content handling settles after
+    await t.rejects(putter.handleContentP, { message: 'bleh' })
+    t.same(closed(), [-1], 'closed once content handling settles')
+  })
+
+  t.test('input stream error with an integrity emitter', async t => {
+    const integrityEmitter = new Minipass()
+    const putter = write.stream(t.testdir(), { integrityEmitter })
+    putter.write('foo')
+    setTimeout(() => putter.inputStream.emit('error', new Error('bleh')))
+    await t.rejects(putter.promise(), { message: 'bleh' })
+    await t.rejects(putter.handleContentP, { message: 'bleh' })
+    t.same(closed(), [-1], 'closed once content handling settles')
+  })
+
+  t.test('integrity emitter error while input is still open', async t => {
+    const integrityEmitter = new Minipass()
+    const putter = write.stream(t.testdir(), { integrityEmitter })
+    const rejected = t.rejects(putter.promise(), { code: 'EINTEGRITY' })
+    putter.write('foo')
+    await opened()
+    integrityEmitter.emit('error', Object.assign(new Error('bad body'), { code: 'EINTEGRITY' }))
+    await rejected
+    await t.rejects(putter.handleContentP, { code: 'EINTEGRITY' })
+    t.same(closed(), [-1], 'closed without waiting for the input to end')
+  })
+
+  t.test('write failure', async t => {
+    const CACHE = t.testdir()
+    failWrite = Object.assign(new Error('no space'), { code: 'ENOSPC' })
+    await t.rejects(write.stream(CACHE).end(CONTENT).promise(), { code: 'ENOSPC' })
+    t.same(closed(), [-1], 'closed')
+    t.same(fs.readdirSync(path.join(CACHE, 'tmp')), [], 'tmp file removed')
+  })
+
+  t.test('a second failure keeps the first error', async t => {
+    const integrityEmitter = new Minipass()
+    const putter = write.stream(t.testdir(), { integrityEmitter })
+    putter.write('foo')
+    await opened()
+    const rejected = t.rejects(putter.promise(), { message: 'bleh' })
+    putter.inputStream.emit('error', new Error('bleh'))
+    integrityEmitter.emit('error', Object.assign(new Error('bad body'), { code: 'EINTEGRITY' }))
+    await rejected
+    await t.rejects(putter.handleContentP, { message: 'bleh' })
+    t.same(closed(), [-1], 'closed')
+  })
+
+  t.test('tmp file cannot be opened', async t => {
+    const write = mockWrite({
+      '../../lib/util/tmp.js': { tmpName: cache => path.join(cache, 'tmp', 'taken') },
+    })
+    const CACHE = t.testdir({ tmp: { taken: 'already here' } })
+    await t.rejects(write.stream(CACHE).end(CONTENT).promise(), { code: 'EEXIST' })
+    t.same(closed(), [], 'nothing was opened')
+  })
+
+  t.test('zero bytes', async t => {
+    const CACHE = t.testdir()
+    const integrity = ssri.fromData('')
+    await write.stream(CACHE).end(Buffer.alloc(0)).promise()
+    t.equal(fs.readFileSync(contentPath(CACHE, integrity), 'utf8'), '', 'empty content written')
+    t.same(closed(), [-1], 'closed')
+  })
+
+  t.test('zero bytes with an integrity emitter', async t => {
+    const CACHE = t.testdir()
+    const integrityEmitter = new Minipass()
+    const putter = write.stream(CACHE, { integrityEmitter })
+    const emitted = []
+    putter.on('integrity', i => emitted.push(i)).on('size', s => emitted.push(s))
+    putter.end(Buffer.alloc(0))
+    await opened()
+    integrityEmitter.emit('integrity', ssri.fromData(''))
+    integrityEmitter.emit('size', 0)
+    await putter.promise()
+    t.same(emitted, [ssri.fromData(''), 0])
+    t.same(closed(), [-1], 'closed')
+  })
+
+  t.test('close failure after a failed write keeps the write error', async t => {
+    failClose = Object.assign(new Error('close failed'), { code: 'EIO' })
+    await t.rejects(
+      write.stream(t.testdir(), { integrity: ssri.fromData('nope') }).end(CONTENT).promise(),
+      { code: 'EINTEGRITY' }
+    )
+    t.same(closed(), [-1], 'closed')
+  })
+
+  t.test('close failure after a successful write', async t => {
+    const CACHE = t.testdir()
+    failClose = Object.assign(new Error('close failed'), { code: 'EIO' })
+    await t.rejects(write.stream(CACHE).end(CONTENT).promise(), { code: 'EIO' })
+    t.same(closed(), [-1], 'closed')
+    t.same(fs.readdirSync(path.join(CACHE, 'tmp')), [], 'tmp file removed')
+  })
+
+  t.test('writes chunks in order when they arrive in bursts', async t => {
+    // a burst followed by a gap is when minipass@3 delivers data during resume()
+    const chunks = Array.from({ length: 40 }, (_, i) => Buffer.alloc(1000 + i * 997, i))
+    for (let run = 0; run < 20; run++) {
+      const CACHE = t.testdir()
+      const putter = write.stream(CACHE)
+      for (const [i, chunk] of chunks.entries()) {
+        putter.write(chunk)
+        if (i % 7 === 0) {
+          await new Promise(resolve => setTimeout(resolve, 1))
+        } else if (i % 3 === 0) {
+          await new Promise(resolve => setImmediate(resolve))
+        }
+      }
+      const integrity = await new Promise((resolve, reject) => {
+        putter.on('integrity', resolve).on('error', reject)
+        putter.end()
+      })
+      if (!fs.readFileSync(contentPath(CACHE, integrity)).equals(Buffer.concat(chunks))) {
+        t.fail(`content out of order in run ${run}`)
+      }
+      t.same(closed(), [-1])
+    }
+    t.equal(overlapped, 0, 'never more than one write in flight')
+  })
+
+  t.test('slow input adds no listeners per chunk', async t => {
+    const warnings = []
+    const onwarning = w => warnings.push(w)
+    process.on('warning', onwarning)
+    t.teardown(() => process.removeListener('warning', onwarning))
+    const putter = write.stream(t.testdir())
+    for (let i = 0; i < 30; i++) {
+      putter.write(Buffer.alloc(1024, i))
+      await new Promise(resolve => setTimeout(resolve, 1))
+    }
+    await new Promise((resolve, reject) => {
+      putter.on('integrity', resolve).on('error', reject)
+      putter.end()
+    })
+    await new Promise(resolve => setImmediate(resolve))
+    t.same(warnings, [], 'no MaxListenersExceededWarning')
+    t.same(closed(), [-1])
+  })
+})
