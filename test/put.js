@@ -160,3 +160,14 @@ t.test('concurrent puts with identical content', async t => {
   const tmpFiles = await fs.readdir(path.join(CACHE, 'tmp'))
   t.strictSame(tmpFiles, [], 'Nothing left in tmp')
 })
+
+t.test('bulk insertion of a multi-byte string records byte size', async t => {
+  const CACHE = t.testdir()
+  const cacache = require('..')
+  const data = 'héllo 🌍'
+  await put(CACHE, KEY, data)
+  const entry = await index.find(CACHE, KEY)
+  t.equal(entry.size, Buffer.byteLength(data), 'entry size is in bytes')
+  const streamed = await cacache.get.stream(CACHE, KEY).collect()
+  t.same(Buffer.concat(streamed), Buffer.from(data), 'streamed content matches inserted string')
+})
